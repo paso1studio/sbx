@@ -102,6 +102,26 @@ Los sandbox llevan `restart: unless-stopped`, pero Docker Desktop no siempre los
 
 El vigía monta el socket de Docker, así que puede manejar todo Docker. Por eso corre sin red, con el sistema de archivos en solo lectura, sin capacidades y con el script dentro de la imagen. Solo sirve si Docker arranca: conviene activar en Docker Desktop el inicio al abrir sesión.
 
+## Arreglo automático (`sbx-autoreparar`)
+
+Un job que mira lo que se rompió y lo arregla con agentes de Claude Code antes de avisar. Cada 15 minutos revisa el último evento de cada job del sandbox y, si el proyecto tiene `AUTOREPARAR_REPO`, la última corrida de cada workflow de GitHub Actions en la rama principal. Cada falla pasa por tres agentes (`claude -p`, con la sesión del sandbox, nunca la API):
+
+1. **investigar** lee el log y el código y la clasifica: *transitorio* (se relanza), *código* (se arregla) o *externo* (credenciales, cuotas, un servicio caído: se reintenta cada 30 minutos y, si sigue roto a las 2 horas, avisa con el diagnóstico y lo que hace falta).
+2. **arreglar** trabaja en un clon propio en `out/autoreparar/<id>/repo`, en la rama `autoreparar/<id>`, respetando el `CLAUDE.md` del repo.
+3. **probar** corre las verificaciones del repo; si fallan, vuelve a arreglar (dos vueltas como máximo).
+
+Después abre el PR, espera el CI y relanza lo que había fallado. Mergea solo con `AUTOREPARAR_MERGE=1`; si no, avisa que el PR está listo. Por Telegram llegan las cosas ya resueltas, en una línea, y solo pide ayuda cuando necesita a una persona. Tope de 6 incidentes con agentes por día (`AUTOREPARAR_MAX_DIA`). Las variables están en la cabecera de `sandbox/base/sbx-autoreparar`.
+
+```bash
+# en .sandbox/compose.yaml, environment: AUTOREPARAR_REPO, AUTOREPARAR_ENV (de dónde leer TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID)
+# en ~/.config/sbx/<proyecto>.env: GH_TOKEN con permisos de repo y workflow
+sbx up
+sbx cron add "*/15 7-23 * * *" autoreparar sbx-autoreparar
+AUTOREPARAR_SECO=1 sbx run autoreparar-prueba sbx-autoreparar   # investiga y muestra qué haría, sin tocar nada
+```
+
+Lo que no arregla: si el contenedor se queda sin red (pasó el 2026-12-01 con Docker Desktop después de dormir la Mac), tampoco llega a Telegram. Para eso queda el vigía que el proyecto tenga afuera (por ejemplo en GitHub Actions).
+
 ## Cómo se entera Claude Code
 
 `sbx-run` envuelve cada job: guarda el log en `out/runs/` y agrega una línea a `out/events.jsonl`. El hook `sandbox-inbox.sh` (SessionStart y UserPromptSubmit) le pasa a Claude los eventos que todavía no vio. Para esperar un job en vivo: Monitor con `sbx inbox --follow`.

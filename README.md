@@ -124,6 +124,15 @@ Sandboxes use `restart: unless-stopped`, but Docker Desktop doesn't always bring
 
 The watchdog mounts the Docker socket, so it can control all of Docker. That's why it runs with no network, a read-only filesystem, no capabilities and its script baked into the image. It only helps if Docker itself starts: turn on "Start Docker Desktop when you sign in" in Docker Desktop.
 
+## Automatic repair (`sbx-autoreparar`)
+
+A job that watches what broke and fixes it with Claude Code agents before alerting. Every 15 minutes it checks the last event of each sandbox job and, if the project sets `AUTOREPARAR_REPO`, the last run of each GitHub Actions workflow on the main branch. Each failure goes through three agents (`claude -p`, using the sandbox's Claude Code login, never the API): **investigate** (classifies it as transient, code or external), **fix** (in its own clone under `out/autoreparar/<id>/repo`, branch `autoreparar/<id>`) and **test** (runs the repo's checks; up to two fix rounds). Then it opens the PR, waits for CI and relaunches what failed. It merges only with `AUTOREPARAR_MERGE=1`. Telegram gets one line once things are fixed, and a request for help only when a person is needed. Settings are documented at the top of `sandbox/base/sbx-autoreparar`.
+
+```bash
+sbx cron add "*/15 7-23 * * *" autoreparar sbx-autoreparar
+AUTOREPARAR_SECO=1 sbx run autoreparar-test sbx-autoreparar   # dry run: investigate and report, change nothing
+```
+
 ## How Claude Code finds out
 
 `sbx-run` wraps every job: it saves the log in `out/runs/` and appends a line to `out/events.jsonl`. The `sandbox-inbox.sh` hook (SessionStart and UserPromptSubmit) passes Claude the events it hasn't seen yet. To wait for a job live: Monitor with `sbx inbox --follow`.
