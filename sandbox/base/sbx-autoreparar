@@ -123,6 +123,30 @@ def tapar(texto: str) -> str:
     return texto
 
 
+# El .git del clon lo puede tocar un agente: sobre ese clon solo se corren comandos locales, sin hooks ni
+# fsmonitor. Todo lo que usa credenciales (fetch, push) o ejecuta código (relanzar) va en un clon limpio.
+GIT_LOCAL = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor="]
+
+
+def entorno_sin_tokens() -> dict:
+    return {k: v for k, v in os.environ.items()
+            if k not in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+            and not k.startswith("TELEGRAM_")}
+
+
+def clon_limpio(destino: Path) -> Path:
+    """Clon nuevo de la rama principal, con credenciales de gh y sin nada que haya escrito un agente."""
+    shutil.rmtree(destino, ignore_errors=True)
+    if REPO:
+        if os.environ.get("GH_TOKEN"):
+            sh(["gh", "auth", "setup-git"], check=True)
+        url = f"https://github.com/{REPO}.git"
+    else:
+        url = str(WORKSPACE)
+    sh(["git", "clone", "-q", "--branch", RAMA, url, str(destino)], check=True, timeout=900)
+    return destino
+
+
 def cola(texto: str, lineas: int = 300) -> str:
     return "\n".join(texto.splitlines()[-lineas:])
 
@@ -177,9 +201,7 @@ def agente(nombre: str, inc_dir: Path, cwd: Path, prompt: str, esquema: dict, he
     log(f"agente {nombre} en {cwd}")
     # Los agentes leen logs (texto no confiable): no heredan tokens. Push, PR y Telegram los hace solo este
     # orquestador. ANTHROPIC_API_KEY afuera: siempre la suscripción.
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
-           and not k.startswith("TELEGRAM_")}
+    env = entorno_sin_tokens()
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     (inc_dir / f"{nombre}.json").write_text(r.stdout or "")
     if r.stderr:
@@ -346,13 +368,12 @@ def relanzar(inc: dict, despues_de_arreglo: bool) -> bool:
         return r.returncode == 0
     # sbx: el mismo comando con sbx-run, así queda el evento y el log como en el cron.
     cwd = WORKSPACE
-    if despues_de_arreglo and inc.get("repo_dir"):
-        # /workspace es la copia de la Mac y no tiene el merge hasta que alguien haga pull: se prueba con el clon.
-        sh(["git", "fetch", "-q", "origin", RAMA], cwd=Path(inc["repo_dir"]))
-        sh(["git", "checkout", "-q", "--detach", f"origin/{RAMA}"], cwd=Path(inc["repo_dir"]))
-        cwd = Path(inc["repo_dir"])
+    if despues_de_arreglo:
+        # /workspace es la copia de la Mac y no tiene el merge hasta que alguien haga pull: se corre desde un
+        # clon limpio de la rama principal ya mergeada (nunca desde el clon que tocó el agente).
+        cwd = clon_limpio(BASE / inc["id"] / "relanzar")
     r = subprocess.run(["sbx-run", inc["job"], *shlex.split(inc["cmd"])], capture_output=True, text=True,
-                       timeout=3600, env={**os.environ, "SBX_RUN_CWD": str(cwd)})
+                       timeout=3600, env={**entorno_sin_tokens(), "SBX_RUN_CWD": str(cwd)})
     log(f"relanzar {inc['clave']}: código {r.returncode}")
     return r.returncode == 0
 
@@ -360,21 +381,10 @@ def relanzar(inc: dict, despues_de_arreglo: bool) -> bool:
 # --- el ciclo ---------------------------------------------------------------------------------------
 
 def preparar_clon(inc: dict, inc_dir: Path) -> Path:
-    repo_dir = inc_dir / "repo"
-    if not repo_dir.exists():
-        if REPO:
-            # El token nunca va en la URL (quedaría en .git/config, que leen los agentes): git le pide la
-            # credencial a gh, que la toma de GH_TOKEN.
-            if os.environ.get("GH_TOKEN"):
-                sh(["gh", "auth", "setup-git"], check=True)
-            sh(["git", "clone", "-q", "--branch", RAMA, f"https://github.com/{REPO}.git", str(repo_dir)],
-               check=True, timeout=900)
-        else:
-            sh(["git", "clone", "-q", str(WORKSPACE), str(repo_dir)], check=True, timeout=900)
-        sh(["git", "config", "user.name", "sbx-autoreparar"], cwd=repo_dir)
-        sh(["git", "config", "user.email", "sbx-autoreparar@users.noreply.github.com"], cwd=repo_dir)
-    else:
-        sh(["git", "fetch", "-q", "origin"], cwd=repo_dir)
+    # El token nunca va en la URL ni en el .git del clon: git se lo pide a gh, que lo toma de GH_TOKEN.
+    repo_dir = clon_limpio(inc_dir / "repo")
+    sh(["git", "config", "user.name", "sbx-autoreparar"], cwd=repo_dir)
+    sh(["git", "config", "user.email", "sbx-autoreparar@users.noreply.github.com"], cwd=repo_dir)
     return repo_dir
 
 
@@ -441,12 +451,12 @@ def paso(inc: dict, estado: dict) -> None:
     if inc["estado"] == "codigo":
         repo_dir = Path(inc["repo_dir"])
         inc["rama"] = f"autoreparar/{inc['id']}"
-        sh(["git", "checkout", "-q", "-B", inc["rama"], f"origin/{RAMA}"], cwd=repo_dir, check=True)
+        sh([*GIT_LOCAL, "checkout", "-q", "-B", inc["rama"], f"origin/{RAMA}"], cwd=repo_dir, check=True)
         fallo = None
         for vuelta in range(1, MAX_VUELTAS + 1):
             arreglo = arreglar(inc, inc_dir, repo_dir, fallo)
             inc["arreglo"] = arreglo
-            hay_commit = sh(["git", "rev-list", "--count", f"origin/{RAMA}..HEAD"], cwd=repo_dir).stdout.strip() not in ("", "0")
+            hay_commit = sh([*GIT_LOCAL, "rev-list", "--count", f"origin/{RAMA}..HEAD"], cwd=repo_dir).stdout.strip() not in ("", "0")
             if not arreglo["hecho"] or not hay_commit:
                 inc["estado"] = "externo"
                 inc["investigacion"]["plan"] = arreglo["resumen"]
@@ -466,7 +476,12 @@ def paso(inc: dict, estado: dict) -> None:
             log(f"(seco) abriría el PR de {inc['rama']}")
             inc["estado"] = "seco"
             return
-        sh(["git", "push", "-q", "-u", "origin", inc["rama"]], cwd=repo_dir, check=True)
+        # Push desde un clon limpio que trae solo los commits de la rama del agente: nada de su .git se ejecuta
+        # con el token a mano.
+        limpio = clon_limpio(inc_dir / "push")
+        sh(["git", "-c", "core.hooksPath=/dev/null", "fetch", "-q", "--no-tags", str(repo_dir),
+            f"refs/heads/{inc['rama']}:refs/heads/{inc['rama']}"], cwd=limpio, check=True)
+        sh(["git", "-c", "core.hooksPath=/dev/null", "push", "-q", "-u", "origin", inc["rama"]], cwd=limpio, check=True)
         cuerpo = (f"Arreglo automático de sbx-autoreparar.\n\n**Qué falló:** {inc['descripcion']}\n\n"
                   f"**Causa:** {inc['investigacion']['causa']}\n\n**Evidencia:**\n```\n{cola(inc['investigacion']['evidencia'], 30)}\n```\n\n"
                   f"**Cambio:** {inc['arreglo']['resumen']}\n\n**Pruebas:** {', '.join(f'`{c}`' for c in prueba['comandos'])}\n\n"
