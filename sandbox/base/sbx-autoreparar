@@ -254,6 +254,8 @@ Clasificá:
 - transitorio: un corte o una lentitud pasajera (red, un servicio caído un rato, un runner lento) que se
   resuelve relanzando, sin cambiar código. Si se repite siempre igual, no es transitorio.
 - codigo: el arreglo es un cambio en este repo (código, tests, workflow, dependencias, topes de tiempo).
+  Si el arreglo ya está en la rama principal (la falla es de un commit anterior y después entró el cambio que
+  la corrige), también es transitorio: alcanza con relanzar sobre la rama actual.
 - externo: hace falta algo fuera del repo (una credencial vencida, una cuota, un servicio caído por horas,
   una configuración de la máquina).
 """
@@ -373,9 +375,10 @@ def relanzar(inc: dict, despues_de_arreglo: bool) -> bool:
         log(f"(seco) relanzaría {inc['clave']}")
         return False
     if inc["fuente"] == "gh":
-        if despues_de_arreglo:
-            r = gh("workflow", "run", inc["workflow"], "--repo", REPO, "--ref", RAMA)
-        else:
+        # Primero una corrida nueva sobre la rama actual (rerun repite el commit viejo, sin los arreglos que
+        # hayan entrado después); si el workflow no acepta workflow_dispatch, se relanza la misma corrida.
+        r = gh("workflow", "run", inc["workflow"], "--repo", REPO, "--ref", RAMA)
+        if r.returncode != 0 and not despues_de_arreglo:
             r = gh("run", "rerun", str(inc["run_id"]), "--repo", REPO, "--failed")
             if r.returncode != 0:  # una cancelada no siempre acepta --failed
                 r = gh("run", "rerun", str(inc["run_id"]), "--repo", REPO)
