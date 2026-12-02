@@ -175,7 +175,11 @@ def agente(nombre: str, inc_dir: Path, cwd: Path, prompt: str, esquema: dict, he
     cmd = ["claude", "-p", prompt, "--output-format", "json", "--json-schema", json.dumps(esquema),
            "--model", modelo, "--allowedTools", herramientas, "--permission-mode", "acceptEdits"]
     log(f"agente {nombre} en {cwd}")
-    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}  # siempre la suscripción
+    # Los agentes leen logs (texto no confiable): no heredan tokens. Push, PR y Telegram los hace solo este
+    # orquestador. ANTHROPIC_API_KEY afuera: siempre la suscripción.
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ANTHROPIC_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+           and not k.startswith("TELEGRAM_")}
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     (inc_dir / f"{nombre}.json").write_text(r.stdout or "")
     if r.stderr:
