@@ -11,6 +11,8 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     network_mode: none
     read_only: true
+    tmpfs:
+      - /tmp        # estado del chequeo de red (fallas seguidas, reinicios por hora)
     cap_drop:
       - ALL
     security_opt:
