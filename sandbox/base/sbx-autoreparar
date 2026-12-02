@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""sbx-autoreparar: detecta lo que se rompió y lo arregla con agentes antes de avisar.
+
+Corre como un job más del sandbox (cada 15 minutos):
+    sbx cron add "*/15 7-23 * * *" autoreparar sbx-autoreparar
+
+Mira dos fuentes:
+  - los jobs del sandbox: el último evento de cada job en /out/events.jsonl salió con código != 0;
+  - GitHub Actions (si hay AUTOREPARAR_REPO): la última corrida terminada de cada workflow en la rama
+    principal falló, se canceló o pasó el tope de tiempo.
+
+Cada falla es un incidente que pasa por agentes de Claude Code (`claude -p`, con la sesión del sandbox):
+  1. investigar  lee los logs y el código y clasifica: transitorio, código o externo.
+  2. arreglar    (solo código) en un clon propio en /out/autoreparar/<id>/repo, rama autoreparar/<id>.
+  3. probar      corre los tests que el repo pide; si fallan, vuelve a arreglar (hasta 2 vueltas).
+  4. relanzar    transitorio: relanza ya. Código: abre el PR, espera el CI y relanza después del merge
+                 (mergea solo con AUTOREPARAR_MERGE=1). Externo: reintenta cada 30 minutos.
+
+Por Telegram avisa lo resuelto (en una línea, ya resuelto) y solo escala cuando necesita a una persona:
+un PR listo para mergear, algo externo que sigue roto después de 2 horas o un arreglo que no pasó los tests.
+
+Variables (en `environment` de .sandbox/compose.yaml o en ~/.config/sbx/<proyecto>.env):
+  AUTOREPARAR_REPO        owner/nombre en GitHub; sin esto solo mira los jobs del sandbox
+  AUTOREPARAR_RAMA        rama principal (main)
+  AUTOREPARAR_WORKFLOWS   workflows a vigilar, separados por coma (vacío: todos)
+  AUTOREPARAR_IGNORAR     jobs del sandbox a ignorar, separados por coma
+  AUTOREPARAR_ENV         archivo de donde leer TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID (solo esas dos)
+  AUTOREPARAR_MERGE       1: mergea el PR del arreglo cuando el CI pasa
+  AUTOREPARAR_MAX_DIA     incidentes nuevos con agentes por día (6)
+  AUTOREPARAR_SECO        1: investiga y muestra qué haría, sin relanzar, sin PR y sin Telegram
+  GH_TOKEN                token de GitHub (repo y workflow) para gh y git
+"""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+OUT = Path(os.environ.get("SBX_OUT", "/out"))
+BASE = OUT / "autoreparar"
+ESTADO = BASE / "estado.json"
+EVENTOS = OUT / "events.jsonl"
+WORKSPACE = Path("/workspace")
+
+REPO = os.environ.get("AUTOREPARAR_REPO", "").strip()
+RAMA = os.environ.get("AUTOREPARAR_RAMA", "main").strip() or "main"
+WORKFLOWS = {w.strip() for w in os.environ.get("AUTOREPARAR_WORKFLOWS", "").split(",") if w.strip()}
+IGNORAR = {"autoreparar"} | {j.strip() for j in os.environ.get("AUTOREPARAR_IGNORAR", "").split(",") if j.strip()}
+MERGE = os.environ.get("AUTOREPARAR_MERGE") == "1"
+SECO = os.environ.get("AUTOREPARAR_SECO") == "1"
+MAX_DIA = int(os.environ.get("AUTOREPARAR_MAX_DIA", "6"))
+MAX_VUELTAS = 2
+ESCALAR_EXTERNO = dt.timedelta(hours=2)
+REINTENTO_EXTERNO = dt.timedelta(minutes=30)
+MAX_RELANZAR_TRANSITORIO = 2
+FALLIDAS_GH = {"failure", "cancelled", "timed_out", "startup_failure"}
+EN_CURSO: set[str] = set()  # workflows con una corrida andando: no se dan por resueltos hasta que termine
+
+INVESTIGACION = {
+    "type": "object",
+    "properties": {
+        "tipo": {"type": "string", "enum": ["transitorio", "codigo", "externo"]},
+        "causa": {"type": "string", "description": "una oración, en castellano, sin jerga"},
+        "evidencia": {"type": "string", "description": "líneas del log o del código que lo prueban"},
+        "plan": {"type": "string", "description": "qué hay que cambiar (codigo) o qué tiene que pasar (externo)"},
+    },
+    "required": ["tipo", "causa", "evidencia", "plan"],
+}
+ARREGLO = {
+    "type": "object",
+    "properties": {
+        "hecho": {"type": "boolean"},
+        "resumen": {"type": "string", "description": "qué cambió y por qué, para la descripción del PR"},
+        "titulo_commit": {"type": "string"},
+    },
+    "required": ["hecho", "resumen", "titulo_commit"],
+}
+PRUEBA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "comandos": {"type": "array", "items": {"type": "string"}},
+        "detalle": {"type": "string", "description": "qué falló, con la salida relevante, o qué pasó"},
+    },
+    "required": ["ok", "comandos", "detalle"],
+}
+
+
+# --- utilidades ---------------------------------------------------------------------------------
+
+def ahora() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def log(msg: str) -> None:
+    print(f"[autoreparar {ahora():%H:%M:%S}] {msg}", flush=True)
+
+
+def sh(cmd: list[str] | str, cwd: Path | None = None, check: bool = False, timeout: int = 600,
+       env: dict | None = None) -> subprocess.CompletedProcess:
+    r = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True,
+                       timeout=timeout, env={**os.environ, **(env or {})})
+    if check and r.returncode != 0:
+        raise RuntimeError(tapar(f"{cmd} → {r.returncode}: {r.stderr[-2000:]}"))
+    return r
+
+
+def tapar(texto: str) -> str:
+    """Saca credenciales de un texto antes de loguearlo o mandarlo por Telegram."""
+    texto = re.sub(r"(https?://)[^@\s/]+@", r"\1***@", texto)
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        if os.environ.get(var):
+            texto = texto.replace(os.environ[var], "***")
+    return texto
+
+
+def cola(texto: str, lineas: int = 300) -> str:
+    return "\n".join(texto.splitlines()[-lineas:])
+
+
+def cargar_estado() -> dict:
+    if ESTADO.exists():
+        return json.loads(ESTADO.read_text())
+    return {"incidentes": {}, "dia": "", "agentes_hoy": 0}
+
+
+def guardar_estado(e: dict) -> None:
+    tmp = ESTADO.with_suffix(".tmp")
+    tmp.write_text(json.dumps(e, ensure_ascii=False, indent=2))
+    tmp.replace(ESTADO)
+
+
+def telegram(texto: str) -> None:
+    if SECO:
+        log(f"(seco) Telegram: {texto}")
+        return
+    vars_ = {}
+    archivo = os.environ.get("AUTOREPARAR_ENV")
+    if archivo and Path(archivo).exists():
+        for linea in Path(archivo).read_text().splitlines():
+            m = re.match(r"\s*(?:export\s+)?(TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID)\s*=\s*['\"]?([^'\"\s]+)", linea)
+            if m:
+                vars_[m.group(1)] = m.group(2)
+    token = vars_.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat = vars_.get("TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
+    if not (token and chat):
+        log(f"sin Telegram configurado: {texto}")
+        return
+    texto = tapar(texto)
+    datos = urllib.parse.urlencode({"chat_id": chat, "text": texto, "disable_web_page_preview": "true"}).encode()
+    try:
+        urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", datos, timeout=20)
+    except Exception as ex:  # el aviso no puede tirar abajo la reparación
+        log(f"Telegram falló ({type(ex).__name__}): {texto}")
+
+
+def proyecto() -> str:
+    return REPO or os.environ.get("SBX_PROYECTO", "") or WORKSPACE.resolve().name
+
+
+# --- agentes -------------------------------------------------------------------------------------
+
+def agente(nombre: str, inc_dir: Path, cwd: Path, prompt: str, esquema: dict, herramientas: str,
+           modelo: str = "opus", timeout: int = 1800) -> dict:
+    """Corre `claude -p` con salida estructurada y guarda la transcripción en el directorio del incidente."""
+    cmd = ["claude", "-p", prompt, "--output-format", "json", "--json-schema", json.dumps(esquema),
+           "--model", modelo, "--allowedTools", herramientas, "--permission-mode", "acceptEdits"]
+    log(f"agente {nombre} en {cwd}")
+    env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}  # siempre la suscripción
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+    (inc_dir / f"{nombre}.json").write_text(r.stdout or "")
+    if r.stderr:
+        (inc_dir / f"{nombre}.stderr").write_text(r.stderr)
+    try:
+        salida = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"el agente {nombre} no devolvió JSON (código {r.returncode}): {r.stderr[-500:]}")
+    estructurado = salida.get("structured_output")
+    if not isinstance(estructurado, dict):
+        raise RuntimeError(f"el agente {nombre} terminó sin respuesta estructurada: {str(salida.get('result'))[:500]}")
+    return estructurado
+
+
+CONTEXTO = """Sos parte de un sistema que repara solo lo que se rompe en el proyecto {proyecto}.
+Trabajás sin una persona del otro lado: no hagas preguntas, decidí con lo que encuentres.
+Respetá el CLAUDE.md del repo (idioma, convenciones, revisiones obligatorias antes de commitear).
+"""
+
+
+def investigar(inc: dict, inc_dir: Path, repo_dir: Path) -> dict:
+    historia = "\n".join(inc.get("historia", []))
+    prompt = CONTEXTO.format(proyecto=proyecto()) + f"""
+Falló: {inc['descripcion']}
+Comando: {inc.get('cmd', '-')}
+Últimas corridas de lo mismo (fecha, código):
+{historia or '-'}
+
+El log de la falla está en {inc_dir / 'falla.log'}. El código del repo, en la rama principal, está en {repo_dir}.
+
+Investigá la causa raíz. Leé el log completo, buscá en el código y en el historial de git qué cambió, y probá
+lo que haga falta (conexiones, DNS, versiones) con comandos que no modifiquen nada.
+
+Clasificá:
+- transitorio: un corte o una lentitud pasajera (red, un servicio caído un rato, un runner lento) que se
+  resuelve relanzando, sin cambiar código. Si se repite siempre igual, no es transitorio.
+- codigo: el arreglo es un cambio en este repo (código, tests, workflow, dependencias, topes de tiempo).
+- externo: hace falta algo fuera del repo (una credencial vencida, una cuota, un servicio caído por horas,
+  una configuración de la máquina).
+"""
+    return agente("investigar", inc_dir, repo_dir, prompt, INVESTIGACION, "Read,Grep,Glob,Bash")
+
+
+def arreglar(inc: dict, inc_dir: Path, repo_dir: Path, fallo_prueba: str | None) -> dict:
+    extra = f"\nLa prueba anterior del arreglo falló así:\n{fallo_prueba}\nCorregilo.\n" if fallo_prueba else ""
+    prompt = CONTEXTO.format(proyecto=proyecto()) + f"""
+Falló: {inc['descripcion']}
+Diagnóstico de la investigación:
+- causa: {inc['investigacion']['causa']}
+- evidencia: {inc['investigacion']['evidencia']}
+- plan: {inc['investigacion']['plan']}
+{extra}
+Estás en {repo_dir}, en la rama {inc['rama']} creada desde {RAMA}. Hacé el cambio mínimo que arregla la causa
+raíz (no tapes el síntoma: nada de saltear tests ni silenciar errores). Si el repo exige una revisión antes del
+commit, hacela como dice su CLAUDE.md. Commiteá con un mensaje en el formato del repo. No hagas push.
+Si te convencés de que no se arregla en el repo, devolvé hecho=false y explicá por qué en el resumen.
+"""
+    return agente("arreglar" + ("-2" if fallo_prueba else ""), inc_dir, repo_dir, prompt, ARREGLO,
+                  "Read,Grep,Glob,Edit,Write,Bash", timeout=3600)
+
+
+def probar(inc: dict, inc_dir: Path, repo_dir: Path, vuelta: int) -> dict:
+    prompt = CONTEXTO.format(proyecto=proyecto()) + f"""
+Otro agente acaba de commitear un arreglo en {repo_dir} (rama {inc['rama']}) para esta falla:
+{inc['descripcion']} · causa: {inc['investigacion']['causa']}
+
+Verificalo. Mirá el diff contra {RAMA} (git diff {RAMA}...HEAD) y corré las verificaciones que el repo usa
+(su CLAUDE.md y sus workflows de CI te dicen cuáles): primero los tests de lo que cambió, después los que puedas
+del resto. Si un test necesita algo que este contenedor no tiene (una base, un servicio), decilo en el detalle
+y no lo cuentes como falla. Si el arreglo es sobre el propio CI, validá la sintaxis del workflow.
+Corré también, si se puede sin efectos en producción, una reproducción de la falla original.
+No modifiques archivos. ok=true solo si todo lo que pudiste correr pasa.
+"""
+    return agente(f"probar-{vuelta}", inc_dir, repo_dir, prompt, PRUEBA, "Read,Grep,Glob,Bash", modelo="sonnet")
+
+
+# --- fuentes de fallas -----------------------------------------------------------------------------
+
+def fallas_sandbox() -> dict[str, dict]:
+    if not EVENTOS.exists():
+        return {}
+    ultimos: dict[str, list[dict]] = {}
+    for linea in EVENTOS.read_text().splitlines():
+        try:
+            ev = json.loads(linea)
+        except json.JSONDecodeError:
+            continue
+        ultimos.setdefault(ev["job"], []).append(ev)
+    fallas = {}
+    for job, evs in ultimos.items():
+        if job in IGNORAR or job.startswith("diag"):
+            continue
+        ult = evs[-1]
+        if ult.get("exit", 0) != 0:
+            fallas[f"sbx:{job}"] = {
+                "fuente": "sbx", "job": job, "cmd": ult.get("cmd", ""), "log": ult.get("log", ""),
+                "descripcion": f"el job {job} del sandbox salió con código {ult['exit']} ({ult['ts']})",
+                "historia": [f"{e['ts']} código {e['exit']}" for e in evs[-12:]],
+            }
+    return fallas
+
+
+def gh(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return sh(["gh", *args], timeout=timeout)
+
+
+def fallas_github() -> dict[str, dict]:
+    if not REPO:
+        return {}
+    r = gh("run", "list", "--repo", REPO, "--branch", RAMA, "-L", "60",
+           "--json", "databaseId,attempt,workflowName,conclusion,status,event,createdAt,url,headSha")
+    if r.returncode != 0:
+        log(f"gh run list falló: {r.stderr.strip()[:300]}")
+        return {}
+    vistos: set[str] = set()
+    fallas = {}
+    for run in json.loads(r.stdout):  # de la más nueva a la más vieja
+        wf = run["workflowName"]
+        if wf in vistos or (WORKFLOWS and wf not in WORKFLOWS):
+            continue
+        vistos.add(wf)
+        if run["status"] != "completed":
+            EN_CURSO.add(f"gh:{wf}")
+            continue
+        if run["conclusion"] in FALLIDAS_GH:
+            fallas[f"gh:{wf}"] = {
+                "fuente": "gh", "workflow": wf, "run_id": run["databaseId"], "url": run["url"],
+                "corrida": f"{run['databaseId']}#{run.get('attempt', 1)}",
+                "descripcion": f"la corrida de GitHub Actions «{wf}» en {RAMA} terminó en {run['conclusion']} ({run['url']})",
+            }
+    return fallas
+
+
+def log_de_la_falla(f: dict) -> str:
+    if f["fuente"] == "sbx":
+        ruta = WORKSPACE / f["log"]  # .sandbox/out/runs/... visto desde /workspace
+        alt = OUT / f["log"].removeprefix(".sandbox/out/")
+        for p in (alt, ruta):
+            if p.exists():
+                return cola(p.read_text(errors="replace"), 800)
+        return "(no se encontró el log)"
+    jobs = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--json", "jobs").stdout
+    fallido = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log-failed", timeout=300).stdout
+    if not fallido.strip():  # cancelada por tope: no hay paso "failed", se mira el final del log entero
+        fallido = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log", timeout=300).stdout
+    return f"Jobs:\n{jobs}\n\nLog:\n{cola(fallido, 800)}"
+
+
+# --- relanzar --------------------------------------------------------------------------------------
+
+def relanzar(inc: dict, despues_de_arreglo: bool) -> bool:
+    """Relanza lo que falló. Devuelve True si se pudo lanzar (sbx: si salió bien)."""
+    if SECO:
+        log(f"(seco) relanzaría {inc['clave']}")
+        return False
+    if inc["fuente"] == "gh":
+        if despues_de_arreglo:
+            r = gh("workflow", "run", inc["workflow"], "--repo", REPO, "--ref", RAMA)
+        else:
+            r = gh("run", "rerun", str(inc["run_id"]), "--repo", REPO, "--failed")
+            if r.returncode != 0:  # una cancelada no siempre acepta --failed
+                r = gh("run", "rerun", str(inc["run_id"]), "--repo", REPO)
+        log(f"relanzar {inc['clave']}: {r.returncode} {r.stderr.strip()[:200]}")
+        return r.returncode == 0
+    # sbx: el mismo comando con sbx-run, así queda el evento y el log como en el cron.
+    cwd = WORKSPACE
+    if despues_de_arreglo and inc.get("repo_dir"):
+        # /workspace es la copia de la Mac y no tiene el merge hasta que alguien haga pull: se prueba con el clon.
+        sh(["git", "fetch", "-q", "origin", RAMA], cwd=Path(inc["repo_dir"]))
+        sh(["git", "checkout", "-q", "--detach", f"origin/{RAMA}"], cwd=Path(inc["repo_dir"]))
+        cwd = Path(inc["repo_dir"])
+    r = subprocess.run(["sbx-run", inc["job"], *shlex.split(inc["cmd"])], capture_output=True, text=True,
+                       timeout=3600, env={**os.environ, "SBX_RUN_CWD": str(cwd)})
+    log(f"relanzar {inc['clave']}: código {r.returncode}")
+    return r.returncode == 0
+
+
+# --- el ciclo ---------------------------------------------------------------------------------------
+
+def preparar_clon(inc: dict, inc_dir: Path) -> Path:
+    repo_dir = inc_dir / "repo"
+    if not repo_dir.exists():
+        if REPO:
+            # El token nunca va en la URL (quedaría en .git/config, que leen los agentes): git le pide la
+            # credencial a gh, que la toma de GH_TOKEN.
+            if os.environ.get("GH_TOKEN"):
+                sh(["gh", "auth", "setup-git"], check=True)
+            sh(["git", "clone", "-q", "--branch", RAMA, f"https://github.com/{REPO}.git", str(repo_dir)],
+               check=True, timeout=900)
+        else:
+            sh(["git", "clone", "-q", str(WORKSPACE), str(repo_dir)], check=True, timeout=900)
+        sh(["git", "config", "user.name", "sbx-autoreparar"], cwd=repo_dir)
+        sh(["git", "config", "user.email", "sbx-autoreparar@users.noreply.github.com"], cwd=repo_dir)
+    else:
+        sh(["git", "fetch", "-q", "origin"], cwd=repo_dir)
+    return repo_dir
+
+
+def resolver(inc: dict, como: str) -> None:
+    inc["estado"] = "resuelto"
+    inc["resuelto_at"] = ahora().isoformat()
+    causa = inc.get("investigacion", {}).get("causa", "")
+    detalle = f" · {causa}" if causa else ""
+    if inc.get("pr"):
+        detalle += f" · {inc['pr']}"
+    telegram(f"🔧 {proyecto()} · {inc['nombre']}: {como}{detalle}")
+
+
+def paso(inc: dict, estado: dict) -> None:
+    """Avanza un incidente un paso. Cada paso es idempotente: si se corta, el ciclo siguiente lo retoma."""
+    inc_dir = BASE / inc["id"]
+    inc_dir.mkdir(parents=True, exist_ok=True)
+
+    if inc["estado"] == "nuevo":
+        if estado["agentes_hoy"] >= MAX_DIA:
+            if not inc.get("tope_avisado"):
+                telegram(f"⚠️ {proyecto()} · {inc['nombre']} falló y ya usé los {MAX_DIA} arreglos automáticos de hoy. "
+                         f"Queda para revisar a mano: {inc['descripcion']}")
+                inc["tope_avisado"] = True
+            return
+        (inc_dir / "falla.log").write_text(log_de_la_falla(inc))
+        repo_dir = preparar_clon(inc, inc_dir)
+        inc["repo_dir"] = str(repo_dir)
+        estado["agentes_hoy"] += 1
+        inc["investigacion"] = investigar(inc, inc_dir, repo_dir)
+        inc["estado"] = inc["investigacion"]["tipo"]
+        log(f"{inc['clave']}: {inc['estado']} · {inc['investigacion']['causa']}")
+        return
+
+    if inc["estado"] == "transitorio":
+        if inc.get("relanzadas", 0) >= MAX_RELANZAR_TRANSITORIO:
+            inc["estado"] = "externo"  # relanzar no alcanza: pasa a esperar y escalar
+            return
+        inc["relanzadas"] = inc.get("relanzadas", 0) + 1
+        ok = relanzar(inc, despues_de_arreglo=False)
+        if inc["fuente"] == "sbx" and ok:
+            resolver(inc, "falló y lo relancé, ya salió")
+        elif inc["fuente"] == "gh" and ok:
+            inc["estado"] = "esperando_ci"
+        return
+
+    if inc["estado"] == "externo":
+        desde = dt.datetime.fromisoformat(inc["creado_at"])
+        if ahora() - desde > ESCALAR_EXTERNO and not inc.get("escalado"):
+            inv = inc["investigacion"]
+            telegram(f"🆘 {proyecto()} · {inc['nombre']} sigue roto hace {int((ahora() - desde).total_seconds() // 3600)} h "
+                     f"y no se arregla desde el repo.\nCausa: {inv['causa']}\nQué hace falta: {inv['plan']}")
+            inc["escalado"] = True
+        ult = dt.datetime.fromisoformat(inc.get("ultimo_reintento", inc["creado_at"]))
+        if ahora() - ult >= REINTENTO_EXTERNO:
+            inc["ultimo_reintento"] = ahora().isoformat()
+            if relanzar(inc, despues_de_arreglo=False):
+                if inc["fuente"] == "sbx":
+                    resolver(inc, "se cayó algo externo; reintenté hasta que salió")
+                else:
+                    inc["estado"] = "esperando_ci"
+        return
+
+    if inc["estado"] == "codigo":
+        repo_dir = Path(inc["repo_dir"])
+        inc["rama"] = f"autoreparar/{inc['id']}"
+        sh(["git", "checkout", "-q", "-B", inc["rama"], f"origin/{RAMA}"], cwd=repo_dir, check=True)
+        fallo = None
+        for vuelta in range(1, MAX_VUELTAS + 1):
+            arreglo = arreglar(inc, inc_dir, repo_dir, fallo)
+            inc["arreglo"] = arreglo
+            hay_commit = sh(["git", "rev-list", "--count", f"origin/{RAMA}..HEAD"], cwd=repo_dir).stdout.strip() not in ("", "0")
+            if not arreglo["hecho"] or not hay_commit:
+                inc["estado"] = "externo"
+                inc["investigacion"]["plan"] = arreglo["resumen"]
+                return
+            prueba = probar(inc, inc_dir, repo_dir, vuelta)
+            inc["prueba"] = prueba
+            if prueba["ok"]:
+                break
+            fallo = prueba["detalle"]
+        else:
+            telegram(f"🆘 {proyecto()} · {inc['nombre']}: armé un arreglo pero no pasó los tests en {MAX_VUELTAS} vueltas.\n"
+                     f"Causa: {inc['investigacion']['causa']}\nÚltima falla: {cola(fallo or '', 15)}\n"
+                     f"Rama local en el sandbox: {repo_dir} ({inc['rama']})")
+            inc["estado"] = "escalado"
+            return
+        if SECO:
+            log(f"(seco) abriría el PR de {inc['rama']}")
+            inc["estado"] = "seco"
+            return
+        sh(["git", "push", "-q", "-u", "origin", inc["rama"]], cwd=repo_dir, check=True)
+        cuerpo = (f"Arreglo automático de sbx-autoreparar.\n\n**Qué falló:** {inc['descripcion']}\n\n"
+                  f"**Causa:** {inc['investigacion']['causa']}\n\n**Evidencia:**\n```\n{cola(inc['investigacion']['evidencia'], 30)}\n```\n\n"
+                  f"**Cambio:** {inc['arreglo']['resumen']}\n\n**Pruebas:** {', '.join(f'`{c}`' for c in prueba['comandos'])}\n\n"
+                  f"{prueba['detalle']}\n")
+        r = gh("pr", "create", "--repo", REPO, "--base", RAMA, "--head", inc["rama"],
+               "--title", inc["arreglo"]["titulo_commit"], "--body", cuerpo)
+        if r.returncode != 0:
+            raise RuntimeError(f"gh pr create: {r.stderr[-500:]}")
+        inc["pr"] = r.stdout.strip().splitlines()[-1]
+        inc["estado"] = "pr_abierto"
+        return
+
+    if inc["estado"] == "pr_abierto":
+        datos = json.loads(gh("pr", "view", inc["pr"], "--repo", REPO, "--json", "state,statusCheckRollup").stdout or "{}")
+        if datos.get("state") == "MERGED":
+            inc["estado"] = "mergeado"
+            return
+        if datos.get("state") == "CLOSED":
+            inc["estado"] = "cerrado"
+            return
+        checks = datos.get("statusCheckRollup") or []
+        pendientes = [c for c in checks if c.get("status") not in (None, "COMPLETED")]
+        rojos = [c for c in checks if c.get("conclusion") not in (None, "SUCCESS", "SKIPPED", "NEUTRAL")]
+        if pendientes:
+            return
+        if rojos:
+            if not inc.get("pr_rojo_avisado"):
+                telegram(f"🆘 {proyecto()} · {inc['nombre']}: el PR del arreglo quedó con el CI en rojo "
+                         f"({', '.join(c.get('name', '?') for c in rojos)}). {inc['pr']}")
+                inc["pr_rojo_avisado"] = True
+            return
+        if MERGE:
+            r = gh("pr", "merge", inc["pr"], "--repo", REPO, "--squash", "--delete-branch")
+            if r.returncode == 0:
+                inc["estado"] = "mergeado"
+        elif not inc.get("listo_avisado"):
+            telegram(f"✅ {proyecto()} · {inc['nombre']}: lo arreglé y el CI pasó. Falta tu merge: {inc['pr']}\n"
+                     f"Causa: {inc['investigacion']['causa']}")
+            inc["listo_avisado"] = True
+        return
+
+    if inc["estado"] == "mergeado":
+        if relanzar(inc, despues_de_arreglo=True):
+            if inc["fuente"] == "sbx":
+                resolver(inc, "lo arreglé, se mergeó y lo relancé: salió. Hacé git pull en la Mac para que el cron use el arreglo")
+            else:
+                inc["estado"] = "esperando_ci"
+        return
+    # esperando_ci: lo resuelve el ciclo cuando la última corrida del workflow pasa (ver `ciclo`).
+
+
+def ciclo() -> None:
+    BASE.mkdir(parents=True, exist_ok=True)
+    with open(BASE / ".lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("otro ciclo sigue corriendo; salgo")
+            return
+        estado = cargar_estado()
+        hoy = ahora().date().isoformat()
+        if estado["dia"] != hoy:
+            estado["dia"], estado["agentes_hoy"] = hoy, 0
+
+        fallas = {**fallas_sandbox(), **fallas_github()}
+        abiertos = {c: i for c, i in estado["incidentes"].items() if i["estado"] not in ("resuelto", "cerrado")}
+
+        # Lo que ya no falla se resolvió (solo, o por un relanzamiento nuestro).
+        for clave, inc in abiertos.items():
+            if clave not in fallas and clave not in EN_CURSO and inc["estado"] not in ("pr_abierto", "mergeado"):
+                resolver(inc, "volvió a andar" if inc["estado"] in ("nuevo", "externo", "transitorio")
+                         else "relanzado después del arreglo: pasó")
+        for clave, f in fallas.items():
+            inc = estado["incidentes"].get(clave)
+            if inc and inc["estado"] not in ("resuelto", "cerrado"):
+                # GitHub: una corrida nueva que también falla después de relanzar → se vuelve a mirar.
+                if inc["estado"] == "esperando_ci" and f.get("corrida") != inc.get("corrida"):
+                    inc.update(f)
+                    inc["estado"] = "externo" if inc.get("investigacion", {}).get("tipo") != "codigo" else "nuevo"
+                continue
+            estado["incidentes"][clave] = {
+                **f, "clave": clave, "estado": "nuevo", "creado_at": ahora().isoformat(),
+                "id": f"{ahora():%Y%m%d-%H%M}-{re.sub(r'[^a-z0-9]+', '-', clave.lower()).strip('-')}",
+                "nombre": f.get("job") or f.get("workflow"),
+            }
+        guardar_estado(estado)
+
+        for clave, inc in sorted(estado["incidentes"].items(), key=lambda kv: kv[1]["creado_at"]):
+            if inc["estado"] in ("resuelto", "cerrado", "escalado", "seco", "esperando_ci"):
+                continue
+            try:
+                paso(inc, estado)
+            except Exception as ex:
+                inc["errores"] = inc.get("errores", 0) + 1
+                log(f"{clave}: error en {inc['estado']}: {ex}")
+                if inc["errores"] >= 3 and not inc.get("error_avisado"):
+                    telegram(f"🆘 {proyecto()} · {inc['nombre']}: el sistema de arreglo automático se trabó "
+                             f"({inc['estado']}): {str(ex)[:300]}")
+                    inc["error_avisado"] = True
+            guardar_estado(estado)
+
+
+if __name__ == "__main__":
+    if REPO and not shutil.which("gh"):
+        sys.exit("sbx-autoreparar: falta gh en la imagen (agregalo a .sandbox/packages.txt y corré sbx up)")
+    if REPO and not os.environ.get("GH_TOKEN"):
+        sys.exit("sbx-autoreparar: falta GH_TOKEN en ~/.config/sbx/<proyecto>.env (repo y workflow); no hago nada")
+    ciclo()

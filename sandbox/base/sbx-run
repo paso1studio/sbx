@@ -8,7 +8,7 @@ start=$(date +%s)
 stamp=$(date +%Y%m%d-%H%M%S)
 log="runs/${stamp}-${job}.log"
 
-cd /workspace
+cd "${SBX_RUN_CWD:-/workspace}"
 "$@" > "/out/${log}" 2>&1
 code=$?
 

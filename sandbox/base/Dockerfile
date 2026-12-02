@@ -22,11 +22,11 @@ ARG TZ=UTC
 # Paquetes mínimos + supercronic (demonio de cron pensado para contenedores).
 RUN set -eux; \
     if command -v apk >/dev/null; then \
-        apk add --no-cache bash tzdata curl jq git python3 py3-pip supercronic tini libgcc libstdc++ ripgrep; \
+        apk add --no-cache bash tzdata curl jq git github-cli python3 py3-pip supercronic tini libgcc libstdc++ ripgrep; \
     else \
         export DEBIAN_FRONTEND=noninteractive; \
         apt-get update; \
-        apt-get install -y --no-install-recommends bash tzdata curl ca-certificates jq git python3 python3-venv python3-pip tini ripgrep; \
+        apt-get install -y --no-install-recommends bash tzdata curl ca-certificates jq git gh python3 python3-venv python3-pip tini ripgrep; \
         rm -rf /var/lib/apt/lists/*; \
         curl -fsSL -o /usr/local/bin/supercronic \
             "https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-${TARGETARCH}"; \
@@ -41,8 +41,8 @@ ENV TZ=${TZ} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-COPY sbx-run entrypoint.sh osascript /usr/local/bin/
-RUN chmod +x /usr/local/bin/sbx-run /usr/local/bin/entrypoint.sh /usr/local/bin/osascript; \
+COPY sbx-run sbx-autoreparar entrypoint.sh osascript /usr/local/bin/
+RUN chmod +x /usr/local/bin/sbx-run /usr/local/bin/sbx-autoreparar /usr/local/bin/entrypoint.sh /usr/local/bin/osascript; \
     if command -v adduser >/dev/null && ! command -v useradd >/dev/null; then adduser -D -u 10001 sbx; \
     else useradd -m -u 10001 sbx; fi
 
