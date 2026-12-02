@@ -327,7 +327,7 @@ def fallas_github() -> dict[str, dict]:
     if not REPO:
         return {}
     r = gh("run", "list", "--repo", REPO, "--branch", RAMA, "-L", "60",
-           "--json", "databaseId,attempt,workflowName,conclusion,status,event,createdAt,url,headSha")
+           "--json", "databaseId,updatedAt,workflowName,conclusion,status,event,createdAt,url,headSha")
     if r.returncode != 0:
         log(f"gh run list falló: {r.stderr.strip()[:300]}")
         return {}
@@ -344,7 +344,7 @@ def fallas_github() -> dict[str, dict]:
         if run["conclusion"] in FALLIDAS_GH:
             fallas[f"gh:{wf}"] = {
                 "fuente": "gh", "workflow": wf, "run_id": run["databaseId"], "url": run["url"],
-                "corrida": f"{run['databaseId']}#{run.get('attempt', 1)}",
+                "corrida": f"{run['databaseId']}@{run['updatedAt']}",  # un relanzamiento cambia updatedAt
                 "descripcion": f"la corrida de GitHub Actions «{wf}» en {RAMA} terminó en {run['conclusion']} ({run['url']})",
             }
     return fallas
