@@ -2,14 +2,27 @@
 # Envuelve cada job del crontab: guarda el log y deja un evento en /out/events.jsonl
 # para que Claude Code en el host se entere de que terminó.
 #   uso: sbx-run <nombre-del-job> <comando...>
+#
+# Un job no corre dos veces a la vez: si la corrida anterior sigue andando (el cron la vuelve a lanzar o
+# sbx-autoreparar la relanza), esta sale con 75 sin correr nada y sin dejar evento. El 2026-12-07 dos corridas
+# superpuestas de radar-metricas se trabaron entre sí escribiendo las mismas filas.
 set -uo pipefail
 job="$1"; shift
+
+locks=/tmp/sbx-locks
+mkdir -p "$locks"
+exec 9>"${locks}/${job//\//_}.lock"
+if ! flock -n 9; then
+  echo "[sbx-run] ${job} ya está corriendo; salteo esta corrida"
+  exit 75
+fi
+
 start=$(date +%s)
 stamp=$(date +%Y%m%d-%H%M%S)
 log="runs/${stamp}-${job}.log"
 
 cd "${SBX_RUN_CWD:-/workspace}"
-"$@" > "/out/${log}" 2>&1
+"$@" > "/out/${log}" 2>&1 9>&-   # el job no hereda el lock: lo tiene solo este sbx-run
 code=$?
 
 jq -cn --arg job "$job" --arg cmd "$*" --arg log ".sandbox/out/${log}" \
