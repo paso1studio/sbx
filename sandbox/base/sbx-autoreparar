@@ -13,7 +13,8 @@ Cada falla es un incidente que pasa por agentes de Claude Code (`claude -p`, con
   1. investigar  lee los logs y el código y clasifica: transitorio, código o externo.
   2. arreglar    (solo código) en un clon propio en /out/autoreparar/<id>/repo, rama autoreparar/<id>.
   3. probar      corre los tests que el repo pide; si fallan, vuelve a arreglar (hasta 2 vueltas).
-  4. relanzar    transitorio: relanza ya. Código: abre el PR, espera el CI y relanza después del merge
+  4. relanzar    transitorio: relanza ya; si relanzado vuelve a fallar, se investiga otra vez (una vez) con el
+                 diagnóstico anterior a la vista. Código: abre el PR, espera el CI y relanza después del merge
                  (mergea solo con AUTOREPARAR_MERGE=1). Externo: reintenta cada 30 minutos.
 
 Por Telegram avisa lo resuelto (en una línea, ya resuelto) y solo escala cuando necesita a una persona:
@@ -63,6 +64,10 @@ MAX_VUELTAS = 2
 ESCALAR_EXTERNO = dt.timedelta(hours=2)
 REINTENTO_EXTERNO = dt.timedelta(minutes=30)
 MAX_RELANZAR_TRANSITORIO = 2
+# Un "transitorio" que vuelve a fallar después de relanzar se investiga otra vez (no pasa directo a externo),
+# con el diagnóstico anterior a la vista. Una vez: si la segunda investigación tampoco lo resuelve, escala.
+MAX_INVESTIGACIONES = 2
+SIN_LOG = "SIN LA SALIDA DEL PASO QUE FALLÓ:"
 FALLIDAS_GH = {"failure", "cancelled", "timed_out", "startup_failure"}
 EN_CURSO: set[str] = set()  # workflows con una corrida andando: no se dan por resueltos hasta que termine
 
@@ -240,16 +245,32 @@ Respetá el CLAUDE.md del repo (idioma, convenciones, revisiones obligatorias an
 
 def investigar(inc: dict, inc_dir: Path, repo_dir: Path) -> dict:
     historia = "\n".join(inc.get("historia", []))
+    previos = ""
+    for n, p in enumerate(inc.get("intentos", []), 1):
+        previos += (f"\nInvestigación {n} (ya probada, NO alcanzó): tipo {p['tipo']} · causa: {p['causa']}\n"
+                    f"  plan: {p['plan']}\n")
+    if previos:
+        previos = ("\nEsta falla ya se investigó y se relanzó según ese diagnóstico, y volvió a fallar igual. "
+                   "No es transitoria: buscá la causa que se escapó y seguí el plan B que haya quedado escrito."
+                   + previos)
     prompt = CONTEXTO.format(proyecto=proyecto()) + f"""
 Falló: {inc['descripcion']}
 Comando: {inc.get('cmd', '-')}
 Últimas corridas de lo mismo (fecha, código):
 {historia or '-'}
-
+{previos}
 El log de la falla está en {inc_dir / 'falla.log'}. El código del repo, en la rama principal, está en {repo_dir}.
 
 Investigá la causa raíz. Leé el log completo, buscá en el código y en el historial de git qué cambió, y probá
 lo que haga falta (conexiones, DNS, versiones) con comandos que no modifiquen nada.
+
+Si el log dice "{SIN_LOG}", no viste el error real: que el comando pase acá no prueba que fue pasajero. En ese
+caso no lo clasifiques como transitorio solo por eso; reproducí con el comando exacto del CI y, si pasa, decí en
+la evidencia que faltó el log.
+Para chequeos contra bases externas que cambian solas (pip-audit, npm audit, escáneres de vulnerabilidades o
+licencias), una falla nueva sin cambios en el repo suele ser un aviso nuevo publicado, no un corte: corré el
+chequeo sin caché (por ejemplo `--cache-dir "$(mktemp -d)"`) y, en pip-audit, con los dos servicios
+(`-s pypi` y `-s osv`). Si alguno marca una vulnerabilidad con versión corregida, es codigo: subir la dependencia.
 
 Clasificá:
 - transitorio: un corte o una lentitud pasajera (red, un servicio caído un rato, un runner lento) que se
@@ -362,9 +383,17 @@ def log_de_la_falla(f: dict) -> str:
                 return cola(p.read_text(errors="replace"), 800)
         return "(no se encontró el log)"
     jobs = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--json", "jobs").stdout
-    fallido = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log-failed", timeout=300).stdout
+    r = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log-failed", timeout=300)
+    fallido = r.stdout
     if not fallido.strip():  # cancelada por tope: no hay paso "failed", se mira el final del log entero
-        fallido = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log", timeout=300).stdout
+        r = gh("run", "view", str(f["run_id"]), "--repo", REPO, "--log", timeout=300)
+        fallido = r.stdout
+    if not fallido.strip():
+        # Sin la salida del paso que falló el agente adivina (el 2026-12-07 tomó por transitorio un pip-audit
+        # con 30 CVE porque el log vino vacío). Se le dice explícitamente, con el error de gh.
+        fallido = (f"{SIN_LOG} gh run view devolvió {r.returncode}: {tapar(r.stderr.strip())[:500]}\n"
+                   "Probablemente el token no tiene permiso de lectura de Actions.")
+        log(f"{f['workflow']}: no pude bajar el log de la corrida {f['run_id']}")
     return f"Jobs:\n{jobs}\n\nLog:\n{cola(fallido, 800)}"
 
 
@@ -417,6 +446,19 @@ def resolver(inc: dict, como: str) -> None:
     telegram(f"🔧 {proyecto()} · {inc['nombre']}: {como}{detalle}")
 
 
+def reinvestigar(inc: dict) -> bool:
+    """Un transitorio que relanzado vuelve a fallar se investiga otra vez, con el diagnóstico viejo a la vista."""
+    inv = inc.get("investigacion") or {}
+    if inv.get("tipo") != "transitorio" or len(inc.get("intentos", [])) + 1 >= MAX_INVESTIGACIONES:
+        return False
+    inc.setdefault("intentos", []).append(inv)
+    inc.pop("investigacion", None)
+    inc["relanzadas"] = 0
+    inc["estado"] = "nuevo"
+    log(f"{inc['clave']}: relanzar no alcanzó; lo vuelvo a investigar")
+    return True
+
+
 def paso(inc: dict, estado: dict) -> None:
     """Avanza un incidente un paso. Cada paso es idempotente: si se corta, el ciclo siguiente lo retoma."""
     inc_dir = BASE / inc["id"]
@@ -440,7 +482,8 @@ def paso(inc: dict, estado: dict) -> None:
 
     if inc["estado"] == "transitorio":
         if inc.get("relanzadas", 0) >= MAX_RELANZAR_TRANSITORIO:
-            inc["estado"] = "externo"  # relanzar no alcanza: pasa a esperar y escalar
+            if not reinvestigar(inc):
+                inc["estado"] = "externo"  # relanzar no alcanza y ya se reinvestigó: pasa a esperar y escalar
             return
         inc["relanzadas"] = inc.get("relanzadas", 0) + 1
         ok = relanzar(inc, despues_de_arreglo=False)
@@ -586,7 +629,8 @@ def ciclo() -> None:
                 # GitHub: una corrida nueva que también falla después de relanzar → se vuelve a mirar.
                 if inc["estado"] == "esperando_ci" and f.get("corrida") != inc.get("corrida"):
                     inc.update(f)
-                    inc["estado"] = "externo" if inc.get("investigacion", {}).get("tipo") != "codigo" else "nuevo"
+                    if not reinvestigar(inc):
+                        inc["estado"] = "nuevo" if inc.get("investigacion", {}).get("tipo") == "codigo" else "externo"
                 continue
             estado["incidentes"][clave] = {
                 **f, "clave": clave, "estado": "nuevo", "creado_at": ahora().isoformat(),
