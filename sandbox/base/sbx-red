@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Chequeo de red del sandbox: ¿el contenedor llega a internet?
+#   sbx-red                 prueba y lo dice (desde la Mac: `sbx red`)
+#   sbx-red --antes <job>   lo llama sbx-run antes de cada job; si no hay red, el job no corre
+# Sale con 0 si hay red (o si el chequeo no aplica) y con 69 si no la hay.
+#
+# Por qué: el 2026-12-11 la Mac se durmió y la red de Docker Desktop quedó rota casi 6 horas. Los jobs
+# fallaban con errores que parecían de Neon ("server closed the connection unexpectedly") y el vigía no
+# se enteró, porque la API de Docker le contestaba 500. Este chequeo corre adentro del contenedor y no
+# depende de esa API.
+#
+# Con la red caída deja UN evento "red-caida" en /out/events.jsonl (y otro cada SBX_RED_AVISO_CADA
+# segundos mientras siga así), no uno por cada job salteado. Cuando vuelve, un evento "red-volvio" con
+# los jobs que no corrieron. El estado vive en /tmp del contenedor: reiniciarlo lo borra, y está bien,
+# porque al reiniciar se prueba de nuevo.
+#
+# Variables:
+#   SBX_CHEQUEO_RED=0     no chequear (jobs que no usan la red)
+#   SBX_RED_DESTINOS      URLs a probar, separadas por espacio; alcanza con que responda una
+#   SBX_RED_AVISO_CADA    segundos entre recordatorios con la red caída (3600)
+set -uo pipefail
+
+job=""
+[ "${1:-}" = --antes ] && job="${2:-}"
+
+[ "${SBX_CHEQUEO_RED:-1}" = 0 ] && exit 0
+# Contenedor sin red a propósito (network_mode: none): solo tiene lo.
+[ -n "$(ls /sys/class/net 2>/dev/null | grep -vx lo)" ] || exit 0
+
+DESTINOS="${SBX_RED_DESTINOS:-https://api.github.com https://www.google.com}"
+AVISO_CADA="${SBX_RED_AVISO_CADA:-3600}"
+ESTADO=/tmp/sbx-red
+CAIDA="$ESTADO/caida"
+
+# DNS, TCP y TLS: un TCP solo podría aceptarlo el proxy de red de Docker aunque afuera no haya nada.
+# curl sale con 0 ante cualquier respuesta HTTP, que es lo que importa acá.
+errores=""
+hay_red() {
+  local d err
+  for d in $DESTINOS; do
+    err=$(curl -sS -o /dev/null --connect-timeout 5 -m 10 "$d" 2>&1) && return 0
+    errores+="  $d: ${err:-sin respuesta}"$'\n'
+  done
+  return 1
+}
+
+# Mismo formato que sbx-run, para que lo lean `sbx inbox` y el hook de Claude Code.
+evento() {  # tipo código mensaje [detalle]
+  local stamp log
+  stamp=$(date +%Y%m%d-%H%M%S)
+  log="runs/${stamp}-$1.log"
+  mkdir -p /out/runs 2>/dev/null
+  printf '%s\n%s' "$3" "${4:-}" > "/out/${log}" 2>/dev/null || return 0
+  jq -cn --arg job "$1" --arg cmd "$3" --arg log ".sandbox/out/${log}" --arg ts "$(date -Iseconds)" \
+         --argjson exit "$2" --arg salteado "$job" \
+         '{ts:$ts, job:$job, exit:$exit, secs:0, cmd:$cmd, log:$log} + (if $salteado != "" then {salteado:$salteado} else {} end)' \
+    >> /out/events.jsonl 2>/dev/null
+}
+
+red=0; hay_red && red=1
+mkdir -p "$ESTADO"
+exec 8>"$ESTADO/lock"
+flock 8   # varios jobs pueden arrancar a la vez: uno solo actualiza el estado y deja el evento
+
+if [ "$red" = 1 ]; then
+  if [ -d "$CAIDA" ]; then
+    desde=$(cat "$CAIDA/desde" 2>/dev/null || date +%s)
+    mins=$(( ($(date +%s) - desde) / 60 ))
+    salteados=$(sort "$CAIDA/salteados" 2>/dev/null | uniq -c | awk '{printf "  %s (%s %s)\n", $2, $1, ($1 == 1 ? "vez" : "veces")}')
+    evento red-volvio 0 "La red del sandbox volvió después de ${mins} minutos sin salida a internet." \
+      "$( [ -n "$salteados" ] && printf 'Jobs que no corrieron mientras tanto:\n%s\nCorren solos en su próximo horario; si alguno no puede esperar: sbx run <nombre> <comando...>\n' "$salteados")"
+    rm -rf "$CAIDA"
+    echo "[sbx-red] la red volvió (${mins} min caída)"
+  fi
+  [ -z "$job" ] && echo "[sbx-red] hay red"
+  exit 0
+fi
+
+# Sin red.
+ahora=$(date +%s)
+primera=0
+if [ ! -d "$CAIDA" ]; then
+  mkdir -p "$CAIDA"; echo "$ahora" > "$CAIDA/desde"; primera=1
+fi
+[ -n "$job" ] && echo "$job" >> "$CAIDA/salteados"
+ultimo=$(cat "$CAIDA/aviso" 2>/dev/null || echo 0)
+if [ "$primera" = 1 ] || [ $((ahora - ultimo)) -ge "$AVISO_CADA" ]; then
+  mins=$(( (ahora - $(cat "$CAIDA/desde")) / 60 ))
+  if [ "$primera" = 1 ]; then cuando="Desde ahora"; else cuando="Sigue así hace ${mins} minutos:"; fi
+  evento red-caida 69 \
+    "El sandbox no llega a internet: hay que reiniciar Docker Desktop (docker desktop restart en la Mac). ${cuando} los jobs no corren hasta que vuelva la red." \
+    "$(printf 'Lo que respondió cada destino:\n%s\n%s\n%s\n%s\n' "$errores" \
+      'Suele pasar después de que la Mac se duerme: la red de Docker Desktop queda rota y no se arregla sola.' \
+      'Reiniciar el contenedor no alcanza; hay que reiniciar Docker Desktop entero (docker desktop restart, o desde el ícono de la ballena).' \
+      'Cuando vuelva la red llega un evento red-volvio con los jobs que no corrieron.')"
+  echo "$ahora" > "$CAIDA/aviso"
+fi
+echo "[sbx-red] sin red${job:+: no corre $job}. Reiniciá Docker Desktop (docker desktop restart)."
+printf '%s' "$errores" >&2
+exit 69

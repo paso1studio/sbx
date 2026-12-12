@@ -41,8 +41,8 @@ ENV TZ=${TZ} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-COPY sbx-run sbx-autoreparar entrypoint.sh osascript /usr/local/bin/
-RUN chmod +x /usr/local/bin/sbx-run /usr/local/bin/sbx-autoreparar /usr/local/bin/entrypoint.sh /usr/local/bin/osascript; \
+COPY sbx-run sbx-red sbx-autoreparar entrypoint.sh osascript /usr/local/bin/
+RUN chmod +x /usr/local/bin/sbx-run /usr/local/bin/sbx-red /usr/local/bin/sbx-autoreparar /usr/local/bin/entrypoint.sh /usr/local/bin/osascript; \
     if command -v adduser >/dev/null && ! command -v useradd >/dev/null; then adduser -D -u 10001 sbx; \
     else useradd -m -u 10001 sbx; fi
 

@@ -55,8 +55,8 @@ WORKSPACE = Path("/workspace")
 REPO = os.environ.get("AUTOREPARAR_REPO", "").strip()
 RAMA = os.environ.get("AUTOREPARAR_RAMA", "main").strip() or "main"
 WORKFLOWS = {w.strip() for w in os.environ.get("AUTOREPARAR_WORKFLOWS", "").split(",") if w.strip()}
-# "red" lo escribe el vigía (sandbox/vigia) y lo resuelve él.
-IGNORAR = {"autoreparar", "red"} | {j.strip() for j in os.environ.get("AUTOREPARAR_IGNORAR", "").split(",") if j.strip()}
+# "red" lo escribe el vigía (sandbox/vigia) y "red-caida"/"red-volvio" sbx-red: no son jobs para arreglar.
+IGNORAR = {"autoreparar", "red", "red-caida", "red-volvio"} | {j.strip() for j in os.environ.get("AUTOREPARAR_IGNORAR", "").split(",") if j.strip()}
 MERGE = os.environ.get("AUTOREPARAR_MERGE") == "1"
 SECO = os.environ.get("AUTOREPARAR_SECO") == "1"
 MAX_DIA = int(os.environ.get("AUTOREPARAR_MAX_DIA", "6"))

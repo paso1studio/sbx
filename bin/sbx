@@ -18,6 +18,7 @@ uso: sbx <comando>
   sh                             abre una shell dentro del contenedor
   claude [args]                  Claude Code dentro del contenedor (para hacer /login)
   run <nombre> <comando...>      corre un job una vez ahora (igual que el cron)
+  red                            ¿el contenedor llega a internet? (sbx-run lo prueba antes de cada job)
   logs [-f]                      salida de supercronic
   ps                             todos los sandbox de la Mac
   levantar                       arranca todos los sandbox caídos de la Mac
@@ -253,6 +254,7 @@ main() {
       load_project
       [ $# -ge 2 ] || die "uso: sbx run <nombre> <comando...>"
       compose exec sandbox sbx-run "$@" ;;
+    red) load_project; compose_base exec sandbox sbx-red ;;
     logs) load_project; compose_base logs "$@" sandbox ;;
     ps) docker ps -a --filter "name=^sbx-" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' ;;
     cron) cmd_cron "$@" ;;
