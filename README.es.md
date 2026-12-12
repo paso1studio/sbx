@@ -44,6 +44,7 @@ proyecto/
 | `sbx cron ls` / `rm nombre` | lista o borra (y recarga) |
 | `sbx cron reload` | relee el crontab después de editarlo a mano: el contenedor no se entera solo |
 | `sbx run nombre comando...` | corre un job una vez ahora |
+| `sbx red` | ¿el contenedor llega a internet? (`sbx-run` lo prueba antes de cada job) |
 | `sbx inbox [--all\|--follow]` | jobs que terminaron |
 | `sbx claude` | Claude Code dentro del contenedor (para hacer `/login`) |
 | `sbx ps` | todos los sandbox de la máquina |
@@ -122,7 +123,23 @@ sbx cron add "*/15 7-23 * * *" autoreparar sbx-autoreparar
 AUTOREPARAR_SECO=1 sbx run autoreparar-prueba sbx-autoreparar   # investiga y muestra qué haría, sin tocar nada
 ```
 
-Lo que no arregla: si el contenedor se queda sin red (pasó el 2026-12-01 con Docker Desktop después de dormir la Mac), tampoco llega a Telegram. Para eso queda el vigía que el proyecto tenga afuera (por ejemplo en GitHub Actions).
+Lo que no arregla: si el contenedor se queda sin red (pasó el 2026-12-01 y el 2026-12-11 con Docker Desktop después de dormir la Mac), tampoco llega a Telegram. Para eso están el evento `red-caida` (ver la sección siguiente) y el vigía que el proyecto tenga afuera (por ejemplo en GitHub Actions).
+
+## Sin red en el contenedor (`sbx-red`)
+
+Antes de cada job, `sbx-run` prueba si el contenedor llega a internet (`curl` a `https://api.github.com` y, si no responde, a `https://www.google.com`: DNS, TCP y TLS). Si no llega, el job no corre (sale con 69) y en el inbox queda **un** evento `red-caida` cuyo log dice qué respondió cada destino y que hay que reiniciar Docker Desktop. Mientras la red siga caída se repite un recordatorio por hora, no un evento por cada job salteado. Cuando vuelve, un evento `red-volvio` lista los jobs que no corrieron: corren solos en su próximo horario, o a mano con `sbx run`. `sbx-autoreparar` ignora los dos eventos, y como él también corre con `sbx-run`, sin red no gasta agentes investigando errores de conexión.
+
+`sbx red` hace el mismo chequeo desde la Mac. Variables: `SBX_CHEQUEO_RED=0` lo apaga (jobs que no usan la red), `SBX_RED_DESTINOS` cambia las URLs y `SBX_RED_AVISO_CADA` el intervalo del recordatorio (3600 s). Un contenedor con `network_mode: none` no se chequea. Para tenerlo en un sandbox existente: `sbx base build` y después `sbx up` en el proyecto.
+
+Por qué adentro y no en el vigía: el 2026-12-11 la Mac se durmió, la red de Docker Desktop se cortó casi 6 horas y los jobs fallaban con errores que parecían de Neon ("server closed the connection unexpectedly"). El vigía no se enteró porque la API de Docker le contestaba 500 a cada `docker ps`. Adentro del contenedor, supercronic y `sbx-run` siguieron andando.
+
+**Reinicio automático de Docker Desktop: no.** Se evaluó y alcanza con el aviso:
+
+- El vigía vive dentro de la VM de Docker: no puede reiniciar Docker Desktop. Desde la Mac haría falta algo que corra solo, programado en el host, y eso está prohibido; un hook de Claude Code solo actúa con una sesión abierta, y en ese caso ya hay alguien para avisarle.
+- Reiniciar Docker corta todos los contenedores de la Mac: los jobs a mitad de camino, otros sandbox y las bases de desarrollo de otros proyectos.
+- El mismo 2026-12-11, después del reinicio de las 20:17 la red se volvió a romper a las 20:47 y Docker quedó en un diálogo de error que pedía una persona. Un reinicio automático en bucle lo habría empeorado.
+
+El hook `sandbox-inbox.sh` le pide a Claude que avise del `red-caida` sin resolver y que no reinicie Docker sin el OK del usuario.
 
 ## Cómo se entera Claude Code
 

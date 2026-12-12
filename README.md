@@ -64,6 +64,7 @@ sbx inbox                                 # jobs that finished
 | `sbx cron ls` / `rm name` | lists or removes jobs (and reloads) |
 | `sbx cron reload` | re-reads the crontab after editing it by hand: the container doesn't notice on its own |
 | `sbx run name command...` | runs a job once, now |
+| `sbx red` | can the container reach the internet? (`sbx-run` checks before every job) |
 | `sbx inbox [--all\|--follow]` | jobs that finished |
 | `sbx claude` | Claude Code inside the container (to run `/login`) |
 | `sbx ps` | every sandbox on the machine |
@@ -134,6 +135,22 @@ A job that watches what broke and fixes it with Claude Code agents before alerti
 sbx cron add "*/15 7-23 * * *" autoreparar sbx-autoreparar
 AUTOREPARAR_SECO=1 sbx run autoreparar-test sbx-autoreparar   # dry run: investigate and report, change nothing
 ```
+
+## No network in the container (`sbx-red`)
+
+Before every job, `sbx-run` checks whether the container can reach the internet (`curl` to `https://api.github.com`, falling back to `https://www.google.com`: DNS, TCP and TLS). If it can't, the job doesn't run (exit 69) and the inbox gets **one** `red-caida` event whose log shows what each target answered and says Docker Desktop needs a restart. While the outage lasts there's one reminder per hour, not one event per skipped job. When the network is back, a `red-volvio` event lists the jobs that didn't run: they run at their next scheduled time, or by hand with `sbx run`. `sbx-autoreparar` ignores both events, and since it also runs through `sbx-run`, it doesn't spend agents investigating connection errors while offline.
+
+`sbx red` runs the same check from the Mac. Settings: `SBX_CHEQUEO_RED=0` turns it off (jobs that don't need the network), `SBX_RED_DESTINOS` changes the URLs and `SBX_RED_AVISO_CADA` the reminder interval (3600 s). A container with `network_mode: none` isn't checked. To get it into an existing sandbox: `sbx base build`, then `sbx up` in the project.
+
+Why inside the container and not in the watchdog: on 2026-12-11 the Mac went to sleep, Docker Desktop's network was down for almost 6 hours, and jobs failed with errors that looked like a database problem. The watchdog never noticed because the Docker API answered every `docker ps` with a 500. Inside the container, supercronic and `sbx-run` kept running.
+
+**Restarting Docker Desktop automatically: no.** The alert is enough:
+
+- The watchdog lives inside Docker's VM and can't restart Docker Desktop. On the Mac it would need something scheduled on the host, which this setup forbids; a Claude Code hook only acts while a session is open, and then someone is already there to be told.
+- Restarting Docker stops every container on the Mac: jobs halfway through, other sandboxes, other projects' development databases.
+- That same day, after the 20:17 restart the network broke again at 20:47 and Docker ended up in an error dialog that needed a person. An automatic restart loop would have made it worse.
+
+The `sandbox-inbox.sh` hook asks Claude to report an unresolved `red-caida` and not to restart Docker without the user's OK.
 
 ## How Claude Code finds out
 
